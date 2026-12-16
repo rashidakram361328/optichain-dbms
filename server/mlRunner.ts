@@ -2,7 +2,7 @@ import { execFile } from 'child_process';
 import fs from 'fs';
 import path from 'path';
 import { promisify } from 'util';
-import { db, DB_PATH } from './db.ts';
+import { DB_PATH, isPersistentCloudDb, queryAll, withTransaction } from './db';
 
 const execFileAsync = promisify(execFile);
 
@@ -35,31 +35,20 @@ export interface ForecastRunResult {
   predictions: ForecastPrediction[];
 }
 
-function runTypeScriptForecastFallback(promoNextWeek: boolean): ForecastRunResult {
-  const salesRows = db
-    .prepare(
-      `SELECT Product_ID, Warehouse_ID, Quantity_Sold, Transaction_Timestamp, Promotional_Active
-       FROM Historical_Sales
-       ORDER BY Transaction_Timestamp ASC`
-    )
-    .all() as Array<{
+async function runTypeScriptForecastFallback(promoNextWeek: boolean): Promise<ForecastRunResult> {
+  const salesRows = await queryAll<{
     Product_ID: number;
     Warehouse_ID: number;
     Quantity_Sold: number;
     Transaction_Timestamp: string;
     Promotional_Active: number;
-  }>;
+  }>(
+    `SELECT Product_ID, Warehouse_ID, Quantity_Sold, Transaction_Timestamp, Promotional_Active
+     FROM Historical_Sales
+     ORDER BY Transaction_Timestamp ASC`
+  );
 
-  const stockRows = db
-    .prepare(
-      `SELECT s.Warehouse_ID, w.Location AS Warehouse_Location, s.Product_ID,
-              p.Product_Name, p.Category, p.Reorder_Threshold, s.Quantity_On_Hand
-       FROM Inventory_Stock s
-       INNER JOIN Products p ON s.Product_ID = p.Product_ID
-       INNER JOIN Warehouses w ON s.Warehouse_ID = w.Warehouse_ID
-       ORDER BY s.Product_ID ASC, s.Warehouse_ID ASC`
-    )
-    .all() as Array<{
+  const stockRows = await queryAll<{
     Warehouse_ID: number;
     Warehouse_Location: string;
     Product_ID: number;
@@ -67,14 +56,20 @@ function runTypeScriptForecastFallback(promoNextWeek: boolean): ForecastRunResul
     Category: string;
     Reorder_Threshold: number;
     Quantity_On_Hand: number;
-  }>;
+  }>(
+    `SELECT s.Warehouse_ID, w.Location AS Warehouse_Location, s.Product_ID,
+            p.Product_Name, p.Category, p.Reorder_Threshold, s.Quantity_On_Hand
+     FROM Inventory_Stock s
+     INNER JOIN Products p ON s.Product_ID = p.Product_ID
+     INNER JOIN Warehouses w ON s.Warehouse_ID = w.Warehouse_ID
+     ORDER BY s.Product_ID ASC, s.Warehouse_ID ASC`
+  );
 
-  // Aggregate weekly quantities per (Product_ID, Warehouse_ID)
   const weeklyMap = new Map<string, number[]>();
   for (const r of salesRows) {
     const key = `${r.Product_ID}:${r.Warehouse_ID}`;
     const list = weeklyMap.get(key) || [];
-    list.push(r.Quantity_Sold * 2); // approximate weekly bucket from 2tx/week
+    list.push(Number(r.Quantity_Sold) * 2);
     weeklyMap.set(key, list);
   }
 
@@ -97,7 +92,7 @@ function runTypeScriptForecastFallback(promoNextWeek: boolean): ForecastRunResul
     const avg =
       recent.length > 0
         ? recent.reduce((acc, v) => acc + v, 0) / recent.length
-        : Math.max(5, s.Reorder_Threshold * 0.65);
+        : Math.max(5, Number(s.Reorder_Threshold) * 0.65);
 
     if (history.length >= 2) {
       for (let i = 1; i < history.length; i++) {
@@ -115,49 +110,51 @@ function runTypeScriptForecastFallback(promoNextWeek: boolean): ForecastRunResul
           ? 'Softening'
           : 'Stable';
 
-    const overstockCutoff = Math.max(predictedDemand * 3.5, s.Reorder_Threshold * 4);
+    const qtyOnHand = Number(s.Quantity_On_Hand);
+    const threshold = Number(s.Reorder_Threshold);
+    const overstockCutoff = Math.max(predictedDemand * 3.5, threshold * 4);
     let riskTier: 0 | 1 | 2 = 0;
     let riskLabel = 'Tier 0: Normal';
     let recommendedAction = 'Optimal stock — Maintain standard cycle';
 
-    if (s.Quantity_On_Hand < predictedDemand || s.Quantity_On_Hand <= s.Reorder_Threshold) {
+    if (qtyOnHand < predictedDemand || qtyOnHand <= threshold) {
       riskTier = 1;
       riskLabel = 'Tier 1: High Stockout Risk';
       const deficit = Math.max(
-        Math.ceil(predictedDemand * 2 - s.Quantity_On_Hand),
-        s.Reorder_Threshold * 2 - s.Quantity_On_Hand,
+        Math.ceil(predictedDemand * 2 - qtyOnHand),
+        threshold * 2 - qtyOnHand,
         10
       );
       const peers = productStockMap.get(s.Product_ID) || [];
       const donor = peers.find(
         (p) =>
-          p.Warehouse_ID !== s.Warehouse_ID &&
-          p.Quantity_On_Hand > Math.max(p.Reorder_Threshold * 2.5, deficit + p.Reorder_Threshold)
+          Number(p.Warehouse_ID) !== Number(s.Warehouse_ID) &&
+          Number(p.Quantity_On_Hand) > Math.max(Number(p.Reorder_Threshold) * 2.5, deficit + Number(p.Reorder_Threshold))
       );
       if (donor) {
         const transferQty = Math.max(
           5,
-          Math.min(deficit, Math.floor(donor.Quantity_On_Hand - donor.Reorder_Threshold * 1.5))
+          Math.min(deficit, Math.floor(Number(donor.Quantity_On_Hand) - Number(donor.Reorder_Threshold) * 1.5))
         );
         recommendedAction = `Transfer ${transferQty} units from ${donor.Warehouse_Location} or Reorder +${deficit}`;
       } else {
         recommendedAction = `Reorder +${deficit} units immediately`;
       }
-    } else if (s.Quantity_On_Hand > overstockCutoff) {
+    } else if (qtyOnHand > overstockCutoff) {
       riskTier = 2;
       riskLabel = 'Tier 2: High Overstock Risk';
-      const excess = Math.max(1, Math.round(s.Quantity_On_Hand - predictedDemand * 2.5));
+      const excess = Math.max(1, Math.round(qtyOnHand - predictedDemand * 2.5));
       recommendedAction = `Overstock (${excess} excess units) — Run promotion or redistribute`;
     }
 
     return {
-      Product_ID: s.Product_ID,
+      Product_ID: Number(s.Product_ID),
       Product_Name: s.Product_Name,
       Category: s.Category,
-      Warehouse_ID: s.Warehouse_ID,
+      Warehouse_ID: Number(s.Warehouse_ID),
       Warehouse_Location: s.Warehouse_Location,
-      Current_Stock: s.Quantity_On_Hand,
-      Reorder_Threshold: s.Reorder_Threshold,
+      Current_Stock: qtyOnHand,
+      Reorder_Threshold: threshold,
       Recent_Weekly_Avg: Number(avg.toFixed(1)),
       Predicted_Demand: predictedDemand,
       Demand_Trend: demandTrend,
@@ -178,30 +175,29 @@ function runTypeScriptForecastFallback(promoNextWeek: boolean): ForecastRunResul
     p.Model_RMSE = rmse;
   }
 
-  const persistTx = db.transaction(() => {
-    db.prepare('DELETE FROM Predictive_Logs').run();
-    const ins = db.prepare(
-      `INSERT INTO Predictive_Logs
-        (Product_ID, Warehouse_ID, Predicted_Demand, Recommended_Action, Generated_At, Model_RMSE, Risk_Tier)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`
-    );
+  await withTransaction(async (tx) => {
+    await tx.execute('DELETE FROM Predictive_Logs');
     for (const p of predictions) {
-      ins.run(
-        p.Product_ID,
-        p.Warehouse_ID,
-        p.Predicted_Demand,
-        p.Recommended_Action,
-        p.Generated_At,
-        p.Model_RMSE,
-        p.Risk_Tier
-      );
+      await tx.execute({
+        sql: `INSERT INTO Predictive_Logs
+          (Product_ID, Warehouse_ID, Predicted_Demand, Recommended_Action, Generated_At, Model_RMSE, Risk_Tier)
+          VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        args: [
+          p.Product_ID,
+          p.Warehouse_ID,
+          p.Predicted_Demand,
+          p.Recommended_Action,
+          p.Generated_At,
+          p.Model_RMSE,
+          p.Risk_Tier,
+        ],
+      });
     }
   });
-  persistTx();
 
   return {
     status: 'ok',
-    algorithm: 'Serverless Moving-Average Forecast Fallback (Python runtime unavailable)',
+    algorithm: 'Serverless Forecast Engine (Node/LibSQL)',
     rmse,
     n_samples: totalSamples,
     n_trees: 0,
@@ -214,7 +210,8 @@ function runTypeScriptForecastFallback(promoNextWeek: boolean): ForecastRunResul
 export async function runPythonForecast(promoNextWeek = false): Promise<ForecastRunResult> {
   const scriptPath = path.resolve(process.cwd(), 'python', 'forecast_engine.py');
 
-  if (!fs.existsSync(scriptPath)) {
+  // Use Python Random Forest only when running against local SQLite file where python3 can access DB_PATH
+  if (isPersistentCloudDb || !fs.existsSync(scriptPath)) {
     return runTypeScriptForecastFallback(promoNextWeek);
   }
 
@@ -232,7 +229,7 @@ export async function runPythonForecast(promoNextWeek = false): Promise<Forecast
     return JSON.parse(stdout) as ForecastRunResult;
   } catch (err) {
     console.warn(
-      '[mlRunner] Python forecast unavailable in this runtime, using TypeScript fallback:',
+      '[mlRunner] Python forecast unavailable in this runtime, using serverless fallback:',
       err instanceof Error ? err.message : String(err)
     );
     return runTypeScriptForecastFallback(promoNextWeek);

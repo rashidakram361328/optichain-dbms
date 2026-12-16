@@ -2,8 +2,17 @@ import express, { Express, Request, Response, NextFunction } from 'express';
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
-import { db, initializeDatabase, hashPassword, verifyPassword } from './db.ts';
-import { runPythonForecast } from './mlRunner.ts';
+import {
+  executeSql,
+  hashPassword,
+  initializeDatabase,
+  isPersistentCloudDb,
+  queryAll,
+  queryOne,
+  verifyPassword,
+  withTransaction,
+} from './db';
+import { runPythonForecast } from './mlRunner';
 
 type UserRole = 'Admin' | 'Inventory Manager' | 'Cashier';
 
@@ -26,18 +35,19 @@ let initPromise: Promise<void> | null = null;
 export function ensureInitialized(): Promise<void> {
   if (!initPromise) {
     initPromise = (async () => {
-      initializeDatabase();
-      const predCount = (
-        db.prepare('SELECT COUNT(*) as cnt FROM Predictive_Logs').get() as { cnt: number }
-      ).cnt;
-      if (predCount === 0) {
+      await initializeDatabase();
+      const predRow = await queryOne<{ cnt: number }>('SELECT COUNT(*) as cnt FROM Predictive_Logs');
+      if (Number(predRow?.cnt ?? 0) === 0) {
         try {
           await runPythonForecast(false);
         } catch (err) {
           console.error('Initial forecast population failed:', err);
         }
       }
-    })();
+    })().catch((err) => {
+      initPromise = null;
+      throw err;
+    });
   }
   return initPromise;
 }
@@ -75,7 +85,7 @@ function verifyToken(token: string): AuthUser | null {
   }
 }
 
-function authenticate(req: AuthenticatedRequest, res: Response, next: NextFunction): void {
+async function authenticate(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
   const header = req.headers.authorization;
   if (!header || !header.startsWith('Bearer ')) {
     res.status(401).json({ error: 'Authentication required. Please sign in.' });
@@ -88,22 +98,29 @@ function authenticate(req: AuthenticatedRequest, res: Response, next: NextFuncti
     return;
   }
 
-  const dbUser = db
-    .prepare('SELECT User_ID, Full_Name, Email, Role FROM Users WHERE User_ID = ?')
-    .get(decoded.userId) as { User_ID: number; Full_Name: string; Email: string; Role: UserRole } | undefined;
+  try {
+    const dbUser = await queryOne<{
+      User_ID: number;
+      Full_Name: string;
+      Email: string;
+      Role: UserRole;
+    }>('SELECT User_ID, Full_Name, Email, Role FROM Users WHERE User_ID = ?', [decoded.userId]);
 
-  if (!dbUser) {
-    res.status(401).json({ error: 'User account no longer exists.' });
-    return;
+    if (!dbUser) {
+      res.status(401).json({ error: 'User account no longer exists.' });
+      return;
+    }
+
+    req.user = {
+      userId: Number(dbUser.User_ID),
+      fullName: dbUser.Full_Name,
+      email: dbUser.Email,
+      role: dbUser.Role,
+    };
+    next();
+  } catch (err) {
+    res.status(500).json({ error: 'Authentication lookup failed: ' + (err instanceof Error ? err.message : String(err)) });
   }
-
-  req.user = {
-    userId: dbUser.User_ID,
-    fullName: dbUser.Full_Name,
-    email: dbUser.Email,
-    role: dbUser.Role,
-  };
-  next();
 }
 
 function requireRole(...allowedRoles: UserRole[]) {
@@ -166,69 +183,84 @@ export function createApiApp(): Express {
     res.json({
       status: 'ok',
       runtime: process.env.VERCEL ? 'vercel-serverless' : 'node-express',
-      engine: 'SQLite + Express + RandomForest',
+      databaseMode: isPersistentCloudDb
+        ? 'turso-libsql-cloud'
+        : process.env.VERCEL
+          ? 'ephemeral-tmp-sqlite'
+          : 'local-sqlite',
+      persistentCloudDb: isPersistentCloudDb,
     });
   });
 
-  app.get('/api/auth/status', (_req, res) => {
-    const row = db.prepare('SELECT COUNT(*) as cnt FROM Users').get() as { cnt: number };
-    res.json({ needsSetup: row.cnt === 0 });
-  });
-
-  app.post('/api/auth/setup', (req, res) => {
-    const existingCount = (db.prepare('SELECT COUNT(*) as cnt FROM Users').get() as { cnt: number }).cnt;
-    if (existingCount > 0) {
-      res.status(403).json({ error: 'Workspace has already been initialized. Please sign in.' });
-      return;
-    }
-
-    const { fullName, email, password, createDemoRoles } = req.body as {
-      fullName?: string;
-      email?: string;
-      password?: string;
-      createDemoRoles?: boolean;
-    };
-
-    if (!fullName || !fullName.trim() || !email || !email.includes('@') || !password || password.length < 8) {
-      res.status(400).json({ error: 'Full name, valid email, and password (at least 8 characters) are required.' });
-      return;
-    }
-
-    const normalizedEmail = email.trim().toLowerCase();
-    const adminHash = hashPassword(password);
-
-    const setupTx = db.transaction(() => {
-      const countInside = (db.prepare('SELECT COUNT(*) as cnt FROM Users').get() as { cnt: number }).cnt;
-      if (countInside > 0) {
-        throw new Error('ALREADY_SETUP');
-      }
-
-      const insertUser = db.prepare(
-        'INSERT INTO Users (Full_Name, Email, Password_Hash, Role) VALUES (?, ?, ?, ?)'
-      );
-      const info = insertUser.run(fullName.trim(), normalizedEmail, adminHash, 'Admin');
-      const adminId = Number(info.lastInsertRowid);
-
-      if (createDemoRoles) {
-        insertUser.run(
-          'Ayesha Siddiqui (Demo Manager)',
-          'manager@optichain.edu.pk',
-          hashPassword(password),
-          'Inventory Manager'
-        );
-        insertUser.run(
-          'Bilal Tariq (Demo Cashier)',
-          'cashier@optichain.edu.pk',
-          hashPassword(password),
-          'Cashier'
-        );
-      }
-
-      return adminId;
-    });
-
+  app.get('/api/auth/status', async (_req, res) => {
     try {
-      const adminId = setupTx();
+      const row = await queryOne<{ cnt: number }>('SELECT COUNT(*) as cnt FROM Users');
+      res.json({ needsSetup: Number(row?.cnt ?? 0) === 0 });
+    } catch (err) {
+      const mapped = mapSqliteError(err);
+      res.status(mapped.status).json({ error: mapped.message });
+    }
+  });
+
+  app.post('/api/auth/setup', async (req, res) => {
+    try {
+      const existing = await queryOne<{ cnt: number }>('SELECT COUNT(*) as cnt FROM Users');
+      if (Number(existing?.cnt ?? 0) > 0) {
+        res.status(403).json({ error: 'Workspace has already been initialized. Please sign in.' });
+        return;
+      }
+
+      const { fullName, email, password, createDemoRoles } = req.body as {
+        fullName?: string;
+        email?: string;
+        password?: string;
+        createDemoRoles?: boolean;
+      };
+
+      if (!fullName || !fullName.trim() || !email || !email.includes('@') || !password || password.length < 8) {
+        res.status(400).json({ error: 'Full name, valid email, and password (at least 8 characters) are required.' });
+        return;
+      }
+
+      const normalizedEmail = email.trim().toLowerCase();
+      const adminHash = hashPassword(password);
+
+      const adminId = await withTransaction(async (tx) => {
+        const countRes = await tx.execute('SELECT COUNT(*) as cnt FROM Users');
+        if (Number((countRes.rows[0] as unknown as { cnt: number })?.cnt ?? 0) > 0) {
+          throw new Error('ALREADY_SETUP');
+        }
+
+        const insertRes = await tx.execute({
+          sql: 'INSERT INTO Users (Full_Name, Email, Password_Hash, Role) VALUES (?, ?, ?, ?)',
+          args: [fullName.trim(), normalizedEmail, adminHash, 'Admin'],
+        });
+        const newAdminId = Number(insertRes.lastInsertRowid ?? 0);
+
+        if (createDemoRoles) {
+          await tx.execute({
+            sql: 'INSERT INTO Users (Full_Name, Email, Password_Hash, Role) VALUES (?, ?, ?, ?)',
+            args: [
+              'Ayesha Siddiqui (Demo Manager)',
+              'manager@optichain.edu.pk',
+              hashPassword(password),
+              'Inventory Manager',
+            ],
+          });
+          await tx.execute({
+            sql: 'INSERT INTO Users (Full_Name, Email, Password_Hash, Role) VALUES (?, ?, ?, ?)',
+            args: [
+              'Bilal Tariq (Demo Cashier)',
+              'cashier@optichain.edu.pk',
+              hashPassword(password),
+              'Cashier',
+            ],
+          });
+        }
+
+        return newAdminId;
+      });
+
       const user: AuthUser = {
         userId: adminId,
         fullName: fullName.trim(),
@@ -247,31 +279,40 @@ export function createApiApp(): Express {
     }
   });
 
-  app.post('/api/auth/login', (req, res) => {
-    const { email, password } = req.body as { email?: string; password?: string };
-    if (!email || !password) {
-      res.status(400).json({ error: 'Email and password are required.' });
-      return;
-    }
-    const row = db
-      .prepare('SELECT User_ID, Full_Name, Email, Password_Hash, Role FROM Users WHERE Email = ?')
-      .get(email.trim().toLowerCase()) as
-      | { User_ID: number; Full_Name: string; Email: string; Password_Hash: string; Role: UserRole }
-      | undefined;
+  app.post('/api/auth/login', async (req, res) => {
+    try {
+      const { email, password } = req.body as { email?: string; password?: string };
+      if (!email || !password) {
+        res.status(400).json({ error: 'Email and password are required.' });
+        return;
+      }
+      const row = await queryOne<{
+        User_ID: number;
+        Full_Name: string;
+        Email: string;
+        Password_Hash: string;
+        Role: UserRole;
+      }>('SELECT User_ID, Full_Name, Email, Password_Hash, Role FROM Users WHERE Email = ?', [
+        email.trim().toLowerCase(),
+      ]);
 
-    if (!row || !verifyPassword(password, row.Password_Hash)) {
-      res.status(401).json({ error: 'Invalid email or password.' });
-      return;
-    }
+      if (!row || !verifyPassword(password, row.Password_Hash)) {
+        res.status(401).json({ error: 'Invalid email or password.' });
+        return;
+      }
 
-    const user: AuthUser = {
-      userId: row.User_ID,
-      fullName: row.Full_Name,
-      email: row.Email,
-      role: row.Role,
-    };
-    const token = signToken(user);
-    res.json({ token, user });
+      const user: AuthUser = {
+        userId: Number(row.User_ID),
+        fullName: row.Full_Name,
+        email: row.Email,
+        role: row.Role,
+      };
+      const token = signToken(user);
+      res.json({ token, user });
+    } catch (err) {
+      const mapped = mapSqliteError(err);
+      res.status(mapped.status).json({ error: mapped.message });
+    }
   });
 
   app.get('/api/auth/me', authenticate, (req: AuthenticatedRequest, res) => {
@@ -281,9 +322,9 @@ export function createApiApp(): Express {
   // -------------------------------------------------------------------------
   // Dashboard Overview
   // -------------------------------------------------------------------------
-  app.get('/api/dashboard', authenticate, (_req: AuthenticatedRequest, res) => {
-    const kpis = db
-      .prepare(
+  app.get('/api/dashboard', authenticate, async (_req: AuthenticatedRequest, res) => {
+    try {
+      const kpis = await queryOne<Record<string, number | null>>(
         `
         SELECT
           (SELECT COUNT(*) FROM Products) AS totalProducts,
@@ -295,11 +336,9 @@ export function createApiApp(): Express {
           (SELECT COALESCE(SUM(Predicted_Demand), 0) FROM Predictive_Logs) AS totalPredictedDemand,
           (SELECT Model_RMSE FROM Predictive_Logs ORDER BY Log_ID DESC LIMIT 1) AS latestRmse
       `
-      )
-      .get() as Record<string, number | null>;
+      );
 
-    const salesTrend = db
-      .prepare(
+      const salesTrend = await queryAll(
         `
         SELECT
           strftime('%Y-W%W', Transaction_Timestamp) AS week,
@@ -310,11 +349,9 @@ export function createApiApp(): Express {
         GROUP BY strftime('%Y-W%W', Transaction_Timestamp)
         ORDER BY week ASC
       `
-      )
-      .all();
+      );
 
-    const warehouseStockChart = db
-      .prepare(
+      const warehouseStockChart = await queryAll(
         `
         SELECT
           w.Warehouse_ID,
@@ -328,11 +365,9 @@ export function createApiApp(): Express {
         GROUP BY w.Warehouse_ID
         ORDER BY w.Warehouse_ID ASC
       `
-      )
-      .all();
+      );
 
-    const demandForecastChart = db
-      .prepare(
+      const demandForecastChart = await queryAll(
         `
         SELECT
           p.Product_Name AS productName,
@@ -346,11 +381,9 @@ export function createApiApp(): Express {
         ORDER BY predictedDemand DESC
         LIMIT 8
       `
-      )
-      .all();
+      );
 
-    const riskCounts = db
-      .prepare(
+      const riskCounts = await queryOne<{ tier0: number | null; tier1: number | null; tier2: number | null }>(
         `
         SELECT
           SUM(CASE WHEN Risk_Tier = 0 THEN 1 ELSE 0 END) AS tier0,
@@ -358,11 +391,9 @@ export function createApiApp(): Express {
           SUM(CASE WHEN Risk_Tier = 2 THEN 1 ELSE 0 END) AS tier2
         FROM Predictive_Logs
       `
-      )
-      .get() as { tier0: number | null; tier1: number | null; tier2: number | null };
+      );
 
-    const recentSales = db
-      .prepare(
+      const recentSales = await queryAll(
         `
         SELECT
           hs.Sale_ID,
@@ -378,11 +409,9 @@ export function createApiApp(): Express {
         ORDER BY hs.Transaction_Timestamp DESC, hs.Sale_ID DESC
         LIMIT 8
       `
-      )
-      .all();
+      );
 
-    const recentInventoryUpdates = db
-      .prepare(
+      const recentInventoryUpdates = await queryAll(
         `
         SELECT
           s.Stock_ID,
@@ -397,11 +426,9 @@ export function createApiApp(): Express {
         ORDER BY s.Last_Updated DESC, s.Stock_ID DESC
         LIMIT 8
       `
-      )
-      .all();
+      );
 
-    const lowStockAlerts = db
-      .prepare(
+      const lowStockAlerts = await queryAll(
         `
         SELECT
           s.Stock_ID,
@@ -420,77 +447,89 @@ export function createApiApp(): Express {
         WHERE s.Quantity_On_Hand <= p.Reorder_Threshold OR pl.Risk_Tier = 1
         ORDER BY (s.Quantity_On_Hand - p.Reorder_Threshold) ASC
       `
-      )
-      .all();
+      );
 
-    res.json({
-      kpis,
-      salesTrend,
-      warehouseStockChart,
-      demandForecastChart,
-      riskSummary: {
-        tier0: riskCounts?.tier0 ?? 0,
-        tier1: riskCounts?.tier1 ?? 0,
-        tier2: riskCounts?.tier2 ?? 0,
-      },
-      recentSales,
-      recentInventoryUpdates,
-      lowStockAlerts,
-    });
+      res.json({
+        kpis,
+        salesTrend,
+        warehouseStockChart,
+        demandForecastChart,
+        riskSummary: {
+          tier0: Number(riskCounts?.tier0 ?? 0),
+          tier1: Number(riskCounts?.tier1 ?? 0),
+          tier2: Number(riskCounts?.tier2 ?? 0),
+        },
+        recentSales,
+        recentInventoryUpdates,
+        lowStockAlerts,
+      });
+    } catch (err) {
+      const mapped = mapSqliteError(err);
+      res.status(mapped.status).json({ error: mapped.message });
+    }
   });
 
   // -------------------------------------------------------------------------
   // Products CRUD
   // -------------------------------------------------------------------------
-  app.get('/api/products', authenticate, (req: AuthenticatedRequest, res) => {
-    const search = String(req.query.search || '').trim();
-    const category = String(req.query.category || '').trim();
+  app.get('/api/products', authenticate, async (req: AuthenticatedRequest, res) => {
+    try {
+      const search = String(req.query.search || '').trim();
+      const category = String(req.query.category || '').trim();
 
-    let sql = `
-      SELECT
-        p.*,
-        COALESCE(SUM(s.Quantity_On_Hand), 0) AS Total_Stock
-      FROM Products p
-      LEFT JOIN Inventory_Stock s ON p.Product_ID = s.Product_ID
-      WHERE 1=1
-    `;
-    const params: unknown[] = [];
+      let sql = `
+        SELECT
+          p.*,
+          COALESCE(SUM(s.Quantity_On_Hand), 0) AS Total_Stock
+        FROM Products p
+        LEFT JOIN Inventory_Stock s ON p.Product_ID = s.Product_ID
+        WHERE 1=1
+      `;
+      const params: (string | number)[] = [];
 
-    if (search) {
-      sql += ' AND (p.Product_Name LIKE ? OR p.Category LIKE ?)';
-      params.push(`%${search}%`, `%${search}%`);
+      if (search) {
+        sql += ' AND (p.Product_Name LIKE ? OR p.Category LIKE ?)';
+        params.push(`%${search}%`, `%${search}%`);
+      }
+      if (category && category !== 'All') {
+        sql += ' AND p.Category = ?';
+        params.push(category);
+      }
+
+      sql += ' GROUP BY p.Product_ID ORDER BY p.Product_ID ASC';
+      const rows = await queryAll(sql, params);
+      res.json(rows);
+    } catch (err) {
+      const mapped = mapSqliteError(err);
+      res.status(mapped.status).json({ error: mapped.message });
     }
-    if (category && category !== 'All') {
-      sql += ' AND p.Category = ?';
-      params.push(category);
-    }
-
-    sql += ' GROUP BY p.Product_ID ORDER BY p.Product_ID ASC';
-    const rows = db.prepare(sql).all(...params);
-    res.json(rows);
   });
 
-  app.get('/api/products/:id', authenticate, (req, res) => {
-    const id = Number(req.params.id);
-    const product = db.prepare('SELECT * FROM Products WHERE Product_ID = ?').get(id);
-    if (!product) {
-      res.status(404).json({ error: 'Product not found.' });
-      return;
-    }
-    const stockByWarehouse = db
-      .prepare(
+  app.get('/api/products/:id', authenticate, async (req, res) => {
+    try {
+      const id = Number(req.params.id);
+      const product = await queryOne('SELECT * FROM Products WHERE Product_ID = ?', [id]);
+      if (!product) {
+        res.status(404).json({ error: 'Product not found.' });
+        return;
+      }
+      const stockByWarehouse = await queryAll(
         `
         SELECT s.*, w.Location AS Warehouse_Location
         FROM Inventory_Stock s
         INNER JOIN Warehouses w ON s.Warehouse_ID = w.Warehouse_ID
         WHERE s.Product_ID = ?
-      `
-      )
-      .all(id);
-    res.json({ product, stockByWarehouse });
+      `,
+        [id]
+      );
+      res.json({ product, stockByWarehouse });
+    } catch (err) {
+      const mapped = mapSqliteError(err);
+      res.status(mapped.status).json({ error: mapped.message });
+    }
   });
 
-  app.post('/api/products', authenticate, requireRole('Admin'), (req, res) => {
+  app.post('/api/products', authenticate, requireRole('Admin'), async (req, res) => {
     const { Product_Name, Category, Unit_Cost, Base_Price, Reorder_Threshold } = req.body as {
       Product_Name?: string;
       Category?: string;
@@ -505,18 +544,17 @@ export function createApiApp(): Express {
     }
 
     try {
-      const info = db
-        .prepare(
-          'INSERT INTO Products (Product_Name, Category, Unit_Cost, Base_Price, Reorder_Threshold) VALUES (?, ?, ?, ?, ?)'
-        )
-        .run(
+      const info = await executeSql(
+        'INSERT INTO Products (Product_Name, Category, Unit_Cost, Base_Price, Reorder_Threshold) VALUES (?, ?, ?, ?, ?)',
+        [
           Product_Name.trim(),
           Category.trim(),
           Number(Unit_Cost),
           Number(Base_Price),
-          Math.trunc(Number(Reorder_Threshold))
-        );
-      const created = db.prepare('SELECT * FROM Products WHERE Product_ID = ?').get(info.lastInsertRowid);
+          Math.trunc(Number(Reorder_Threshold)),
+        ]
+      );
+      const created = await queryOne('SELECT * FROM Products WHERE Product_ID = ?', [info.lastInsertRowid]);
       res.status(201).json(created);
     } catch (err) {
       const mapped = mapSqliteError(err);
@@ -524,7 +562,7 @@ export function createApiApp(): Express {
     }
   });
 
-  app.put('/api/products/:id', authenticate, requireRole('Admin'), (req, res) => {
+  app.put('/api/products/:id', authenticate, requireRole('Admin'), async (req, res) => {
     const id = Number(req.params.id);
     const { Product_Name, Category, Unit_Cost, Base_Price, Reorder_Threshold } = req.body as {
       Product_Name?: string;
@@ -540,27 +578,26 @@ export function createApiApp(): Express {
     }
 
     try {
-      const info = db
-        .prepare(
-          `
-          UPDATE Products
-          SET Product_Name = ?, Category = ?, Unit_Cost = ?, Base_Price = ?, Reorder_Threshold = ?
-          WHERE Product_ID = ?
+      const info = await executeSql(
         `
-        )
-        .run(
+        UPDATE Products
+        SET Product_Name = ?, Category = ?, Unit_Cost = ?, Base_Price = ?, Reorder_Threshold = ?
+        WHERE Product_ID = ?
+      `,
+        [
           Product_Name.trim(),
           Category.trim(),
           Number(Unit_Cost),
           Number(Base_Price),
           Math.trunc(Number(Reorder_Threshold)),
-          id
-        );
-      if (info.changes === 0) {
+          id,
+        ]
+      );
+      if (info.rowsAffected === 0) {
         res.status(404).json({ error: 'Product not found.' });
         return;
       }
-      const updated = db.prepare('SELECT * FROM Products WHERE Product_ID = ?').get(id);
+      const updated = await queryOne('SELECT * FROM Products WHERE Product_ID = ?', [id]);
       res.json(updated);
     } catch (err) {
       const mapped = mapSqliteError(err);
@@ -568,11 +605,11 @@ export function createApiApp(): Express {
     }
   });
 
-  app.delete('/api/products/:id', authenticate, requireRole('Admin'), (req, res) => {
+  app.delete('/api/products/:id', authenticate, requireRole('Admin'), async (req, res) => {
     const id = Number(req.params.id);
     try {
-      const info = db.prepare('DELETE FROM Products WHERE Product_ID = ?').run(id);
-      if (info.changes === 0) {
+      const info = await executeSql('DELETE FROM Products WHERE Product_ID = ?', [id]);
+      if (info.rowsAffected === 0) {
         res.status(404).json({ error: 'Product not found.' });
         return;
       }
@@ -586,9 +623,9 @@ export function createApiApp(): Express {
   // -------------------------------------------------------------------------
   // Warehouses Management
   // -------------------------------------------------------------------------
-  app.get('/api/warehouses', authenticate, (_req, res) => {
-    const rows = db
-      .prepare(
+  app.get('/api/warehouses', authenticate, async (_req, res) => {
+    try {
+      const rows = await queryAll(
         `
         SELECT
           w.*,
@@ -601,43 +638,51 @@ export function createApiApp(): Express {
         GROUP BY w.Warehouse_ID
         ORDER BY w.Warehouse_ID ASC
       `
-      )
-      .all();
-    res.json(rows);
+      );
+      res.json(rows);
+    } catch (err) {
+      const mapped = mapSqliteError(err);
+      res.status(mapped.status).json({ error: mapped.message });
+    }
   });
 
-  app.get('/api/warehouses/:id/stock', authenticate, (req, res) => {
-    const id = Number(req.params.id);
-    const warehouse = db.prepare('SELECT * FROM Warehouses WHERE Warehouse_ID = ?').get(id);
-    if (!warehouse) {
-      res.status(404).json({ error: 'Warehouse not found.' });
-      return;
-    }
-    const items = db
-      .prepare(
+  app.get('/api/warehouses/:id/stock', authenticate, async (req, res) => {
+    try {
+      const id = Number(req.params.id);
+      const warehouse = await queryOne('SELECT * FROM Warehouses WHERE Warehouse_ID = ?', [id]);
+      if (!warehouse) {
+        res.status(404).json({ error: 'Warehouse not found.' });
+        return;
+      }
+      const items = await queryAll(
         `
         SELECT s.*, p.Product_Name, p.Category, p.Unit_Cost, p.Base_Price, p.Reorder_Threshold
         FROM Inventory_Stock s
         INNER JOIN Products p ON s.Product_ID = p.Product_ID
         WHERE s.Warehouse_ID = ?
         ORDER BY p.Product_Name ASC
-      `
-      )
-      .all(id);
-    res.json({ warehouse, items });
+      `,
+        [id]
+      );
+      res.json({ warehouse, items });
+    } catch (err) {
+      const mapped = mapSqliteError(err);
+      res.status(mapped.status).json({ error: mapped.message });
+    }
   });
 
-  app.post('/api/warehouses', authenticate, requireRole('Admin'), (req, res) => {
+  app.post('/api/warehouses', authenticate, requireRole('Admin'), async (req, res) => {
     const { Location, Max_Capacity_M3 } = req.body as { Location?: string; Max_Capacity_M3?: number };
     if (!Location?.trim() || !(Number(Max_Capacity_M3) > 0)) {
       res.status(400).json({ error: 'Location and positive Max Capacity (m3) are required.' });
       return;
     }
     try {
-      const info = db
-        .prepare('INSERT INTO Warehouses (Location, Max_Capacity_M3) VALUES (?, ?)')
-        .run(Location.trim(), Number(Max_Capacity_M3));
-      const created = db.prepare('SELECT * FROM Warehouses WHERE Warehouse_ID = ?').get(info.lastInsertRowid);
+      const info = await executeSql('INSERT INTO Warehouses (Location, Max_Capacity_M3) VALUES (?, ?)', [
+        Location.trim(),
+        Number(Max_Capacity_M3),
+      ]);
+      const created = await queryOne('SELECT * FROM Warehouses WHERE Warehouse_ID = ?', [info.lastInsertRowid]);
       res.status(201).json(created);
     } catch (err) {
       const mapped = mapSqliteError(err);
@@ -645,7 +690,7 @@ export function createApiApp(): Express {
     }
   });
 
-  app.put('/api/warehouses/:id', authenticate, requireRole('Admin', 'Inventory Manager'), (req, res) => {
+  app.put('/api/warehouses/:id', authenticate, requireRole('Admin', 'Inventory Manager'), async (req, res) => {
     const id = Number(req.params.id);
     const { Location, Max_Capacity_M3 } = req.body as { Location?: string; Max_Capacity_M3?: number };
     if (!Location?.trim() || !(Number(Max_Capacity_M3) > 0)) {
@@ -653,14 +698,16 @@ export function createApiApp(): Express {
       return;
     }
     try {
-      const info = db
-        .prepare('UPDATE Warehouses SET Location = ?, Max_Capacity_M3 = ? WHERE Warehouse_ID = ?')
-        .run(Location.trim(), Number(Max_Capacity_M3), id);
-      if (info.changes === 0) {
+      const info = await executeSql('UPDATE Warehouses SET Location = ?, Max_Capacity_M3 = ? WHERE Warehouse_ID = ?', [
+        Location.trim(),
+        Number(Max_Capacity_M3),
+        id,
+      ]);
+      if (info.rowsAffected === 0) {
         res.status(404).json({ error: 'Warehouse not found.' });
         return;
       }
-      const updated = db.prepare('SELECT * FROM Warehouses WHERE Warehouse_ID = ?').get(id);
+      const updated = await queryOne('SELECT * FROM Warehouses WHERE Warehouse_ID = ?', [id]);
       res.json(updated);
     } catch (err) {
       const mapped = mapSqliteError(err);
@@ -671,55 +718,60 @@ export function createApiApp(): Express {
   // -------------------------------------------------------------------------
   // Inventory Stock, Multi-Warehouse Transfers & Expiry Monitoring
   // -------------------------------------------------------------------------
-  app.get('/api/inventory', authenticate, (req, res) => {
-    const warehouseId = req.query.warehouseId ? Number(req.query.warehouseId) : null;
-    const lowOnly = req.query.lowOnly === 'true';
-    const search = String(req.query.search || '').trim();
+  app.get('/api/inventory', authenticate, async (req, res) => {
+    try {
+      const warehouseId = req.query.warehouseId ? Number(req.query.warehouseId) : null;
+      const lowOnly = req.query.lowOnly === 'true';
+      const search = String(req.query.search || '').trim();
 
-    let sql = `
-      SELECT
-        s.Stock_ID,
-        s.Warehouse_ID,
-        w.Location AS Warehouse_Location,
-        s.Product_ID,
-        p.Product_Name,
-        p.Category,
-        p.Unit_Cost,
-        p.Base_Price,
-        p.Reorder_Threshold,
-        s.Quantity_On_Hand,
-        s.Last_Updated,
-        s.Batch_Code,
-        s.Expiry_Date,
-        COALESCE(pl.Predicted_Demand, 0) AS Predicted_Demand,
-        COALESCE(pl.Risk_Tier, CASE WHEN s.Quantity_On_Hand <= p.Reorder_Threshold THEN 1 ELSE 0 END) AS Risk_Tier,
-        pl.Recommended_Action
-      FROM Inventory_Stock s
-      INNER JOIN Warehouses w ON s.Warehouse_ID = w.Warehouse_ID
-      INNER JOIN Products p ON s.Product_ID = p.Product_ID
-      LEFT JOIN Predictive_Logs pl ON pl.Product_ID = s.Product_ID AND pl.Warehouse_ID = s.Warehouse_ID
-      WHERE 1=1
-    `;
-    const params: unknown[] = [];
+      let sql = `
+        SELECT
+          s.Stock_ID,
+          s.Warehouse_ID,
+          w.Location AS Warehouse_Location,
+          s.Product_ID,
+          p.Product_Name,
+          p.Category,
+          p.Unit_Cost,
+          p.Base_Price,
+          p.Reorder_Threshold,
+          s.Quantity_On_Hand,
+          s.Last_Updated,
+          s.Batch_Code,
+          s.Expiry_Date,
+          COALESCE(pl.Predicted_Demand, 0) AS Predicted_Demand,
+          COALESCE(pl.Risk_Tier, CASE WHEN s.Quantity_On_Hand <= p.Reorder_Threshold THEN 1 ELSE 0 END) AS Risk_Tier,
+          pl.Recommended_Action
+        FROM Inventory_Stock s
+        INNER JOIN Warehouses w ON s.Warehouse_ID = w.Warehouse_ID
+        INNER JOIN Products p ON s.Product_ID = p.Product_ID
+        LEFT JOIN Predictive_Logs pl ON pl.Product_ID = s.Product_ID AND pl.Warehouse_ID = s.Warehouse_ID
+        WHERE 1=1
+      `;
+      const params: (string | number)[] = [];
 
-    if (warehouseId) {
-      sql += ' AND s.Warehouse_ID = ?';
-      params.push(warehouseId);
-    }
-    if (lowOnly) {
-      sql += ' AND s.Quantity_On_Hand <= p.Reorder_Threshold';
-    }
-    if (search) {
-      sql += " AND (p.Product_Name LIKE ? OR w.Location LIKE ? OR COALESCE(s.Batch_Code, '') LIKE ?)";
-      params.push(`%${search}%`, `%${search}%`, `%${search}%`);
-    }
+      if (warehouseId) {
+        sql += ' AND s.Warehouse_ID = ?';
+        params.push(warehouseId);
+      }
+      if (lowOnly) {
+        sql += ' AND s.Quantity_On_Hand <= p.Reorder_Threshold';
+      }
+      if (search) {
+        sql += " AND (p.Product_Name LIKE ? OR w.Location LIKE ? OR COALESCE(s.Batch_Code, '') LIKE ?)";
+        params.push(`%${search}%`, `%${search}%`, `%${search}%`);
+      }
 
-    sql += ' ORDER BY s.Quantity_On_Hand <= p.Reorder_Threshold DESC, s.Last_Updated DESC';
-    const rows = db.prepare(sql).all(...params);
-    res.json(rows);
+      sql += ' ORDER BY s.Quantity_On_Hand <= p.Reorder_Threshold DESC, s.Last_Updated DESC';
+      const rows = await queryAll(sql, params);
+      res.json(rows);
+    } catch (err) {
+      const mapped = mapSqliteError(err);
+      res.status(mapped.status).json({ error: mapped.message });
+    }
   });
 
-  app.post('/api/inventory', authenticate, requireRole('Admin', 'Inventory Manager'), (req, res) => {
+  app.post('/api/inventory', authenticate, requireRole('Admin', 'Inventory Manager'), async (req, res) => {
     const { Warehouse_ID, Product_ID, Quantity_On_Hand, Batch_Code, Expiry_Date } = req.body as {
       Warehouse_ID?: number;
       Product_ID?: number;
@@ -735,13 +787,14 @@ export function createApiApp(): Express {
     }
 
     try {
-      const existing = db
-        .prepare('SELECT Stock_ID, Quantity_On_Hand FROM Inventory_Stock WHERE Warehouse_ID = ? AND Product_ID = ?')
-        .get(Number(Warehouse_ID), Number(Product_ID)) as { Stock_ID: number; Quantity_On_Hand: number } | undefined;
+      const existing = await queryOne<{ Stock_ID: number; Quantity_On_Hand: number }>(
+        'SELECT Stock_ID, Quantity_On_Hand FROM Inventory_Stock WHERE Warehouse_ID = ? AND Product_ID = ?',
+        [Number(Warehouse_ID), Number(Product_ID)]
+      );
 
       const now = new Date().toISOString().slice(0, 19).replace('T', ' ');
       if (existing) {
-        db.prepare(
+        await executeSql(
           `
           UPDATE Inventory_Stock
           SET Quantity_On_Hand = Quantity_On_Hand + ?,
@@ -749,27 +802,27 @@ export function createApiApp(): Express {
               Batch_Code = COALESCE(?, Batch_Code),
               Expiry_Date = COALESCE(?, Expiry_Date)
           WHERE Stock_ID = ?
-        `
-        ).run(qty, now, Batch_Code?.trim() || null, Expiry_Date?.trim() || null, existing.Stock_ID);
-        const updated = db.prepare('SELECT * FROM Inventory_Stock WHERE Stock_ID = ?').get(existing.Stock_ID);
+        `,
+          [qty, now, Batch_Code?.trim() || null, Expiry_Date?.trim() || null, existing.Stock_ID]
+        );
+        const updated = await queryOne('SELECT * FROM Inventory_Stock WHERE Stock_ID = ?', [existing.Stock_ID]);
         res.json(updated);
       } else {
-        const info = db
-          .prepare(
-            `
-            INSERT INTO Inventory_Stock (Warehouse_ID, Product_ID, Quantity_On_Hand, Last_Updated, Batch_Code, Expiry_Date)
-            VALUES (?, ?, ?, ?, ?, ?)
+        const info = await executeSql(
           `
-          )
-          .run(
+          INSERT INTO Inventory_Stock (Warehouse_ID, Product_ID, Quantity_On_Hand, Last_Updated, Batch_Code, Expiry_Date)
+          VALUES (?, ?, ?, ?, ?, ?)
+        `,
+          [
             Number(Warehouse_ID),
             Number(Product_ID),
             qty,
             now,
             Batch_Code?.trim() || null,
-            Expiry_Date?.trim() || null
-          );
-        const created = db.prepare('SELECT * FROM Inventory_Stock WHERE Stock_ID = ?').get(info.lastInsertRowid);
+            Expiry_Date?.trim() || null,
+          ]
+        );
+        const created = await queryOne('SELECT * FROM Inventory_Stock WHERE Stock_ID = ?', [info.lastInsertRowid]);
         res.status(201).json(created);
       }
     } catch (err) {
@@ -778,7 +831,7 @@ export function createApiApp(): Express {
     }
   });
 
-  app.put('/api/inventory/:id', authenticate, requireRole('Admin', 'Inventory Manager'), (req, res) => {
+  app.put('/api/inventory/:id', authenticate, requireRole('Admin', 'Inventory Manager'), async (req, res) => {
     const stockId = Number(req.params.id);
     const { Quantity_On_Hand, Batch_Code, Expiry_Date } = req.body as {
       Quantity_On_Hand?: number;
@@ -794,20 +847,19 @@ export function createApiApp(): Express {
 
     const now = new Date().toISOString().slice(0, 19).replace('T', ' ');
     try {
-      const info = db
-        .prepare(
-          `
-          UPDATE Inventory_Stock
-          SET Quantity_On_Hand = ?, Last_Updated = ?, Batch_Code = ?, Expiry_Date = ?
-          WHERE Stock_ID = ?
+      const info = await executeSql(
         `
-        )
-        .run(qty, now, Batch_Code?.trim() || null, Expiry_Date?.trim() || null, stockId);
-      if (info.changes === 0) {
+        UPDATE Inventory_Stock
+        SET Quantity_On_Hand = ?, Last_Updated = ?, Batch_Code = ?, Expiry_Date = ?
+        WHERE Stock_ID = ?
+      `,
+        [qty, now, Batch_Code?.trim() || null, Expiry_Date?.trim() || null, stockId]
+      );
+      if (info.rowsAffected === 0) {
         res.status(404).json({ error: 'Stock record not found.' });
         return;
       }
-      const updated = db.prepare('SELECT * FROM Inventory_Stock WHERE Stock_ID = ?').get(stockId);
+      const updated = await queryOne('SELECT * FROM Inventory_Stock WHERE Stock_ID = ?', [stockId]);
       res.json(updated);
     } catch (err) {
       const mapped = mapSqliteError(err);
@@ -815,9 +867,9 @@ export function createApiApp(): Express {
     }
   });
 
-  app.get('/api/inventory/transfer-suggestions', authenticate, requireRole('Admin', 'Inventory Manager'), (_req, res) => {
-    const suggestions = db
-      .prepare(
+  app.get('/api/inventory/transfer-suggestions', authenticate, requireRole('Admin', 'Inventory Manager'), async (_req, res) => {
+    try {
+      const suggestions = await queryAll(
         `
         SELECT
           low.Product_ID,
@@ -843,12 +895,15 @@ export function createApiApp(): Express {
           AND high.Quantity_On_Hand >= p.Reorder_Threshold * 2.5
         ORDER BY Suggested_Transfer_Qty DESC
       `
-      )
-      .all();
-    res.json(suggestions);
+      );
+      res.json(suggestions);
+    } catch (err) {
+      const mapped = mapSqliteError(err);
+      res.status(mapped.status).json({ error: mapped.message });
+    }
   });
 
-  app.post('/api/inventory/transfer', authenticate, requireRole('Admin', 'Inventory Manager'), (req, res) => {
+  app.post('/api/inventory/transfer', authenticate, requireRole('Admin', 'Inventory Manager'), async (req, res) => {
     const { productId, fromWarehouseId, toWarehouseId, quantity } = req.body as {
       productId?: number;
       fromWarehouseId?: number;
@@ -862,41 +917,43 @@ export function createApiApp(): Express {
       return;
     }
 
-    const transferTx = db.transaction(() => {
-      const source = db
-        .prepare('SELECT Stock_ID, Quantity_On_Hand FROM Inventory_Stock WHERE Warehouse_ID = ? AND Product_ID = ?')
-        .get(Number(fromWarehouseId), Number(productId)) as { Stock_ID: number; Quantity_On_Hand: number } | undefined;
-
-      if (!source || source.Quantity_On_Hand < qty) {
-        throw new Error('INSUFFICIENT_SOURCE_STOCK');
-      }
-
-      const now = new Date().toISOString().slice(0, 19).replace('T', ' ');
-      db.prepare('UPDATE Inventory_Stock SET Quantity_On_Hand = Quantity_On_Hand - ?, Last_Updated = ? WHERE Stock_ID = ?').run(
-        qty,
-        now,
-        source.Stock_ID
-      );
-
-      const dest = db
-        .prepare('SELECT Stock_ID FROM Inventory_Stock WHERE Warehouse_ID = ? AND Product_ID = ?')
-        .get(Number(toWarehouseId), Number(productId)) as { Stock_ID: number } | undefined;
-
-      if (dest) {
-        db.prepare('UPDATE Inventory_Stock SET Quantity_On_Hand = Quantity_On_Hand + ?, Last_Updated = ? WHERE Stock_ID = ?').run(
-          qty,
-          now,
-          dest.Stock_ID
-        );
-      } else {
-        db.prepare(
-          'INSERT INTO Inventory_Stock (Warehouse_ID, Product_ID, Quantity_On_Hand, Last_Updated) VALUES (?, ?, ?, ?)'
-        ).run(Number(toWarehouseId), Number(productId), qty, now);
-      }
-    });
-
     try {
-      transferTx();
+      await withTransaction(async (tx) => {
+        const srcRes = await tx.execute({
+          sql: 'SELECT Stock_ID, Quantity_On_Hand FROM Inventory_Stock WHERE Warehouse_ID = ? AND Product_ID = ?',
+          args: [Number(fromWarehouseId), Number(productId)],
+        });
+        const source = srcRes.rows[0] as unknown as { Stock_ID: number; Quantity_On_Hand: number } | undefined;
+
+        if (!source || Number(source.Quantity_On_Hand) < qty) {
+          throw new Error('INSUFFICIENT_SOURCE_STOCK');
+        }
+
+        const now = new Date().toISOString().slice(0, 19).replace('T', ' ');
+        await tx.execute({
+          sql: 'UPDATE Inventory_Stock SET Quantity_On_Hand = Quantity_On_Hand - ?, Last_Updated = ? WHERE Stock_ID = ?',
+          args: [qty, now, source.Stock_ID],
+        });
+
+        const dstRes = await tx.execute({
+          sql: 'SELECT Stock_ID FROM Inventory_Stock WHERE Warehouse_ID = ? AND Product_ID = ?',
+          args: [Number(toWarehouseId), Number(productId)],
+        });
+        const dest = dstRes.rows[0] as unknown as { Stock_ID: number } | undefined;
+
+        if (dest) {
+          await tx.execute({
+            sql: 'UPDATE Inventory_Stock SET Quantity_On_Hand = Quantity_On_Hand + ?, Last_Updated = ? WHERE Stock_ID = ?',
+            args: [qty, now, dest.Stock_ID],
+          });
+        } else {
+          await tx.execute({
+            sql: 'INSERT INTO Inventory_Stock (Warehouse_ID, Product_ID, Quantity_On_Hand, Last_Updated) VALUES (?, ?, ?, ?)',
+            args: [Number(toWarehouseId), Number(productId), qty, now],
+          });
+        }
+      });
+
       res.json({ transferred: true, quantity: qty });
     } catch (err) {
       if (err instanceof Error && err.message === 'INSUFFICIENT_SOURCE_STOCK') {
@@ -908,9 +965,9 @@ export function createApiApp(): Express {
     }
   });
 
-  app.get('/api/inventory/expiry-alerts', authenticate, requireRole('Admin', 'Inventory Manager'), (_req, res) => {
-    const rows = db
-      .prepare(
+  app.get('/api/inventory/expiry-alerts', authenticate, requireRole('Admin', 'Inventory Manager'), async (_req, res) => {
+    try {
+      const rows = await queryAll(
         `
         SELECT
           s.Stock_ID,
@@ -930,56 +987,64 @@ export function createApiApp(): Express {
         WHERE s.Expiry_Date IS NOT NULL OR s.Quantity_On_Hand > COALESCE(pl.Predicted_Demand, 20) * 4
         ORDER BY CASE WHEN s.Expiry_Date IS NULL THEN 1 ELSE 0 END, s.Expiry_Date ASC
       `
-      )
-      .all();
-    res.json(rows);
+      );
+      res.json(rows);
+    } catch (err) {
+      const mapped = mapSqliteError(err);
+      res.status(mapped.status).json({ error: mapped.message });
+    }
   });
 
   // -------------------------------------------------------------------------
   // Sales Management & Atomic Stock Deduction
   // -------------------------------------------------------------------------
-  app.get('/api/sales', authenticate, (req, res) => {
-    const warehouseId = req.query.warehouseId ? Number(req.query.warehouseId) : null;
-    const promoOnly = req.query.promoOnly === 'true';
-    const search = String(req.query.search || '').trim();
+  app.get('/api/sales', authenticate, async (req, res) => {
+    try {
+      const warehouseId = req.query.warehouseId ? Number(req.query.warehouseId) : null;
+      const promoOnly = req.query.promoOnly === 'true';
+      const search = String(req.query.search || '').trim();
 
-    let sql = `
-      SELECT
-        hs.Sale_ID,
-        hs.Product_ID,
-        p.Product_Name,
-        p.Category,
-        p.Base_Price,
-        hs.Warehouse_ID,
-        w.Location AS Warehouse_Location,
-        hs.Quantity_Sold,
-        hs.Total_Revenue,
-        hs.Transaction_Timestamp,
-        hs.Promotional_Active
-      FROM Historical_Sales hs
-      INNER JOIN Products p ON hs.Product_ID = p.Product_ID
-      INNER JOIN Warehouses w ON hs.Warehouse_ID = w.Warehouse_ID
-      WHERE 1=1
-    `;
-    const params: unknown[] = [];
+      let sql = `
+        SELECT
+          hs.Sale_ID,
+          hs.Product_ID,
+          p.Product_Name,
+          p.Category,
+          p.Base_Price,
+          hs.Warehouse_ID,
+          w.Location AS Warehouse_Location,
+          hs.Quantity_Sold,
+          hs.Total_Revenue,
+          hs.Transaction_Timestamp,
+          hs.Promotional_Active
+        FROM Historical_Sales hs
+        INNER JOIN Products p ON hs.Product_ID = p.Product_ID
+        INNER JOIN Warehouses w ON hs.Warehouse_ID = w.Warehouse_ID
+        WHERE 1=1
+      `;
+      const params: (string | number)[] = [];
 
-    if (warehouseId) {
-      sql += ' AND hs.Warehouse_ID = ?';
-      params.push(warehouseId);
-    }
-    if (promoOnly) {
-      sql += ' AND hs.Promotional_Active = 1';
-    }
-    if (search) {
-      sql += ' AND (p.Product_Name LIKE ? OR w.Location LIKE ?)';
-      params.push(`%${search}%`, `%${search}%`);
-    }
+      if (warehouseId) {
+        sql += ' AND hs.Warehouse_ID = ?';
+        params.push(warehouseId);
+      }
+      if (promoOnly) {
+        sql += ' AND hs.Promotional_Active = 1';
+      }
+      if (search) {
+        sql += ' AND (p.Product_Name LIKE ? OR w.Location LIKE ?)';
+        params.push(`%${search}%`, `%${search}%`);
+      }
 
-    sql += ' ORDER BY hs.Transaction_Timestamp DESC, hs.Sale_ID DESC LIMIT 150';
-    res.json(db.prepare(sql).all(...params));
+      sql += ' ORDER BY hs.Transaction_Timestamp DESC, hs.Sale_ID DESC LIMIT 150';
+      res.json(await queryAll(sql, params));
+    } catch (err) {
+      const mapped = mapSqliteError(err);
+      res.status(mapped.status).json({ error: mapped.message });
+    }
   });
 
-  app.post('/api/sales', authenticate, requireRole('Admin', 'Inventory Manager', 'Cashier'), (req, res) => {
+  app.post('/api/sales', authenticate, requireRole('Admin', 'Inventory Manager', 'Cashier'), async (req, res) => {
     const { Product_ID, Warehouse_ID, Quantity_Sold, Promotional_Active } = req.body as {
       Product_ID?: number;
       Warehouse_ID?: number;
@@ -994,55 +1059,56 @@ export function createApiApp(): Express {
       return;
     }
 
-    const recordSaleTx = db.transaction(() => {
-      const stock = db
-        .prepare('SELECT Stock_ID, Quantity_On_Hand FROM Inventory_Stock WHERE Warehouse_ID = ? AND Product_ID = ?')
-        .get(Number(Warehouse_ID), Number(Product_ID)) as { Stock_ID: number; Quantity_On_Hand: number } | undefined;
-
-      if (!stock) {
-        throw new Error('NO_STOCK_RECORD');
-      }
-      if (stock.Quantity_On_Hand < qty) {
-        throw new Error(`INSUFFICIENT_STOCK:${stock.Quantity_On_Hand}`);
-      }
-
-      const product = db
-        .prepare('SELECT Product_Name, Base_Price FROM Products WHERE Product_ID = ?')
-        .get(Number(Product_ID)) as { Product_Name: string; Base_Price: number } | undefined;
-
-      if (!product) {
-        throw new Error('PRODUCT_NOT_FOUND');
-      }
-
-      const unitPrice = promo ? product.Base_Price * 0.92 : product.Base_Price;
-      const totalRevenue = Number((unitPrice * qty).toFixed(2));
-      const now = new Date().toISOString().slice(0, 19).replace('T', ' ');
-
-      db.prepare('UPDATE Inventory_Stock SET Quantity_On_Hand = Quantity_On_Hand - ?, Last_Updated = ? WHERE Stock_ID = ?').run(
-        qty,
-        now,
-        stock.Stock_ID
-      );
-
-      const insertInfo = db
-        .prepare(
-          `
-          INSERT INTO Historical_Sales
-            (Product_ID, Warehouse_ID, Quantity_Sold, Total_Revenue, Transaction_Timestamp, Promotional_Active)
-          VALUES (?, ?, ?, ?, ?, ?)
-        `
-        )
-        .run(Number(Product_ID), Number(Warehouse_ID), qty, totalRevenue, now, promo);
-
-      return {
-        Sale_ID: Number(insertInfo.lastInsertRowid),
-        Total_Revenue: totalRevenue,
-        Remaining_Stock: stock.Quantity_On_Hand - qty,
-      };
-    });
-
     try {
-      const result = recordSaleTx();
+      const result = await withTransaction(async (tx) => {
+        const stockRes = await tx.execute({
+          sql: 'SELECT Stock_ID, Quantity_On_Hand FROM Inventory_Stock WHERE Warehouse_ID = ? AND Product_ID = ?',
+          args: [Number(Warehouse_ID), Number(Product_ID)],
+        });
+        const stock = stockRes.rows[0] as unknown as { Stock_ID: number; Quantity_On_Hand: number } | undefined;
+
+        if (!stock) {
+          throw new Error('NO_STOCK_RECORD');
+        }
+        if (Number(stock.Quantity_On_Hand) < qty) {
+          throw new Error(`INSUFFICIENT_STOCK:${stock.Quantity_On_Hand}`);
+        }
+
+        const prodRes = await tx.execute({
+          sql: 'SELECT Product_Name, Base_Price FROM Products WHERE Product_ID = ?',
+          args: [Number(Product_ID)],
+        });
+        const product = prodRes.rows[0] as unknown as { Product_Name: string; Base_Price: number } | undefined;
+
+        if (!product) {
+          throw new Error('PRODUCT_NOT_FOUND');
+        }
+
+        const unitPrice = promo ? Number(product.Base_Price) * 0.92 : Number(product.Base_Price);
+        const totalRevenue = Number((unitPrice * qty).toFixed(2));
+        const now = new Date().toISOString().slice(0, 19).replace('T', ' ');
+
+        await tx.execute({
+          sql: 'UPDATE Inventory_Stock SET Quantity_On_Hand = Quantity_On_Hand - ?, Last_Updated = ? WHERE Stock_ID = ?',
+          args: [qty, now, stock.Stock_ID],
+        });
+
+        const insertInfo = await tx.execute({
+          sql: `
+            INSERT INTO Historical_Sales
+              (Product_ID, Warehouse_ID, Quantity_Sold, Total_Revenue, Transaction_Timestamp, Promotional_Active)
+            VALUES (?, ?, ?, ?, ?, ?)
+          `,
+          args: [Number(Product_ID), Number(Warehouse_ID), qty, totalRevenue, now, promo],
+        });
+
+        return {
+          Sale_ID: Number(insertInfo.lastInsertRowid ?? 0),
+          Total_Revenue: totalRevenue,
+          Remaining_Stock: Number(stock.Quantity_On_Hand) - qty,
+        };
+      });
+
       res.status(201).json(result);
     } catch (err) {
       if (err instanceof Error) {
@@ -1068,9 +1134,9 @@ export function createApiApp(): Express {
   // -------------------------------------------------------------------------
   // Machine Learning Demand Prediction & Risk Classification
   // -------------------------------------------------------------------------
-  app.get('/api/predictions', authenticate, requireRole('Admin', 'Inventory Manager'), (_req, res) => {
-    const rows = db
-      .prepare(
+  app.get('/api/predictions', authenticate, requireRole('Admin', 'Inventory Manager'), async (_req, res) => {
+    try {
+      const rows = await queryAll(
         `
         SELECT
           pl.Log_ID,
@@ -1097,19 +1163,22 @@ export function createApiApp(): Express {
         LEFT JOIN Inventory_Stock s ON pl.Product_ID = s.Product_ID AND pl.Warehouse_ID = s.Warehouse_ID
         ORDER BY pl.Risk_Tier DESC, pl.Predicted_Demand DESC
       `
-      )
-      .all();
+      );
 
-    const meta = db
-      .prepare('SELECT Model_RMSE, Generated_At, COUNT(*) AS Count FROM Predictive_Logs')
-      .get() as { Model_RMSE: number | null; Generated_At: string | null; Count: number };
+      const meta = await queryOne<{ Model_RMSE: number | null; Generated_At: string | null; Count: number }>(
+        'SELECT Model_RMSE, Generated_At, COUNT(*) AS Count FROM Predictive_Logs'
+      );
 
-    res.json({
-      rmse: meta?.Model_RMSE ?? null,
-      generatedAt: meta?.Generated_At ?? null,
-      count: meta?.Count ?? 0,
-      predictions: rows,
-    });
+      res.json({
+        rmse: meta?.Model_RMSE ?? null,
+        generatedAt: meta?.Generated_At ?? null,
+        count: Number(meta?.Count ?? 0),
+        predictions: rows,
+      });
+    } catch (err) {
+      const mapped = mapSqliteError(err);
+      res.status(mapped.status).json({ error: mapped.message });
+    }
   });
 
   app.post('/api/predictions/run', authenticate, requireRole('Admin', 'Inventory Manager'), async (req, res) => {
@@ -1127,174 +1196,184 @@ export function createApiApp(): Express {
   // -------------------------------------------------------------------------
   // Reports (7 Report Types)
   // -------------------------------------------------------------------------
-  app.get('/api/reports/:type', authenticate, requireRole('Admin', 'Inventory Manager'), (req, res) => {
-    const reportType = req.params.type;
-    const warehouseId = req.query.warehouseId ? Number(req.query.warehouseId) : null;
-    const category = String(req.query.category || '').trim();
+  app.get('/api/reports/:type', authenticate, requireRole('Admin', 'Inventory Manager'), async (req, res) => {
+    try {
+      const reportType = req.params.type;
+      const warehouseId = req.query.warehouseId ? Number(req.query.warehouseId) : null;
+      const category = String(req.query.category || '').trim();
 
-    let rows: unknown[] = [];
+      let rows: unknown[] = [];
 
-    switch (reportType) {
-      case 'product-inventory': {
-        let sql = `
-          SELECT p.Product_ID, p.Product_Name, p.Category, p.Unit_Cost, p.Base_Price, p.Reorder_Threshold,
-                 COALESCE(SUM(s.Quantity_On_Hand), 0) AS Total_Quantity,
-                 ROUND(COALESCE(SUM(s.Quantity_On_Hand * p.Unit_Cost), 0), 2) AS Inventory_Cost_Value
-          FROM Products p
-          LEFT JOIN Inventory_Stock s ON p.Product_ID = s.Product_ID
-          WHERE 1=1
-        `;
-        const params: unknown[] = [];
-        if (category && category !== 'All') {
-          sql += ' AND p.Category = ?';
-          params.push(category);
+      switch (reportType) {
+        case 'product-inventory': {
+          let sql = `
+            SELECT p.Product_ID, p.Product_Name, p.Category, p.Unit_Cost, p.Base_Price, p.Reorder_Threshold,
+                   COALESCE(SUM(s.Quantity_On_Hand), 0) AS Total_Quantity,
+                   ROUND(COALESCE(SUM(s.Quantity_On_Hand * p.Unit_Cost), 0), 2) AS Inventory_Cost_Value
+            FROM Products p
+            LEFT JOIN Inventory_Stock s ON p.Product_ID = s.Product_ID
+            WHERE 1=1
+          `;
+          const params: (string | number)[] = [];
+          if (category && category !== 'All') {
+            sql += ' AND p.Category = ?';
+            params.push(category);
+          }
+          sql += ' GROUP BY p.Product_ID ORDER BY Total_Quantity ASC';
+          rows = await queryAll(sql, params);
+          break;
         }
-        sql += ' GROUP BY p.Product_ID ORDER BY Total_Quantity ASC';
-        rows = db.prepare(sql).all(...params);
-        break;
-      }
-      case 'warehouse-stock': {
-        let sql = `
-          SELECT w.Warehouse_ID, w.Location, w.Max_Capacity_M3, p.Product_Name, p.Category,
-                 s.Quantity_On_Hand, p.Reorder_Threshold, s.Batch_Code, s.Expiry_Date, s.Last_Updated
-          FROM Inventory_Stock s
-          INNER JOIN Warehouses w ON s.Warehouse_ID = w.Warehouse_ID
-          INNER JOIN Products p ON s.Product_ID = p.Product_ID
-          WHERE 1=1
-        `;
-        const params: unknown[] = [];
-        if (warehouseId) {
-          sql += ' AND w.Warehouse_ID = ?';
-          params.push(warehouseId);
+        case 'warehouse-stock': {
+          let sql = `
+            SELECT w.Warehouse_ID, w.Location, w.Max_Capacity_M3, p.Product_Name, p.Category,
+                   s.Quantity_On_Hand, p.Reorder_Threshold, s.Batch_Code, s.Expiry_Date, s.Last_Updated
+            FROM Inventory_Stock s
+            INNER JOIN Warehouses w ON s.Warehouse_ID = w.Warehouse_ID
+            INNER JOIN Products p ON s.Product_ID = p.Product_ID
+            WHERE 1=1
+          `;
+          const params: (string | number)[] = [];
+          if (warehouseId) {
+            sql += ' AND w.Warehouse_ID = ?';
+            params.push(warehouseId);
+          }
+          sql += ' ORDER BY w.Location ASC, p.Product_Name ASC';
+          rows = await queryAll(sql, params);
+          break;
         }
-        sql += ' ORDER BY w.Location ASC, p.Product_Name ASC';
-        rows = db.prepare(sql).all(...params);
-        break;
-      }
-      case 'sales-history': {
-        let sql = `
-          SELECT hs.Sale_ID, hs.Transaction_Timestamp, p.Product_Name, p.Category,
-                 w.Location AS Warehouse_Location, hs.Quantity_Sold, hs.Total_Revenue,
-                 CASE WHEN hs.Promotional_Active = 1 THEN 'Yes' ELSE 'No' END AS Promotional
-          FROM Historical_Sales hs
-          INNER JOIN Products p ON hs.Product_ID = p.Product_ID
-          INNER JOIN Warehouses w ON hs.Warehouse_ID = w.Warehouse_ID
-          WHERE 1=1
-        `;
-        const params: unknown[] = [];
-        if (warehouseId) {
-          sql += ' AND hs.Warehouse_ID = ?';
-          params.push(warehouseId);
+        case 'sales-history': {
+          let sql = `
+            SELECT hs.Sale_ID, hs.Transaction_Timestamp, p.Product_Name, p.Category,
+                   w.Location AS Warehouse_Location, hs.Quantity_Sold, hs.Total_Revenue,
+                   CASE WHEN hs.Promotional_Active = 1 THEN 'Yes' ELSE 'No' END AS Promotional
+            FROM Historical_Sales hs
+            INNER JOIN Products p ON hs.Product_ID = p.Product_ID
+            INNER JOIN Warehouses w ON hs.Warehouse_ID = w.Warehouse_ID
+            WHERE 1=1
+          `;
+          const params: (string | number)[] = [];
+          if (warehouseId) {
+            sql += ' AND hs.Warehouse_ID = ?';
+            params.push(warehouseId);
+          }
+          sql += ' ORDER BY hs.Transaction_Timestamp DESC LIMIT 300';
+          rows = await queryAll(sql, params);
+          break;
         }
-        sql += ' ORDER BY hs.Transaction_Timestamp DESC LIMIT 300';
-        rows = db.prepare(sql).all(...params);
-        break;
-      }
-      case 'monthly-revenue': {
-        let sql = `
-          SELECT strftime('%Y-%m', hs.Transaction_Timestamp) AS Month,
-                 w.Location AS Warehouse_Location,
-                 COUNT(*) AS Transactions,
-                 SUM(hs.Quantity_Sold) AS Total_Units_Sold,
-                 ROUND(SUM(hs.Total_Revenue), 2) AS Total_Revenue
-          FROM Historical_Sales hs
-          INNER JOIN Warehouses w ON hs.Warehouse_ID = w.Warehouse_ID
-          WHERE 1=1
-        `;
-        const params: unknown[] = [];
-        if (warehouseId) {
-          sql += ' AND hs.Warehouse_ID = ?';
-          params.push(warehouseId);
+        case 'monthly-revenue': {
+          let sql = `
+            SELECT strftime('%Y-%m', hs.Transaction_Timestamp) AS Month,
+                   w.Location AS Warehouse_Location,
+                   COUNT(*) AS Transactions,
+                   SUM(hs.Quantity_Sold) AS Total_Units_Sold,
+                   ROUND(SUM(hs.Total_Revenue), 2) AS Total_Revenue
+            FROM Historical_Sales hs
+            INNER JOIN Warehouses w ON hs.Warehouse_ID = w.Warehouse_ID
+            WHERE 1=1
+          `;
+          const params: (string | number)[] = [];
+          if (warehouseId) {
+            sql += ' AND hs.Warehouse_ID = ?';
+            params.push(warehouseId);
+          }
+          sql += ' GROUP BY Month, w.Warehouse_ID ORDER BY Month DESC, Total_Revenue DESC';
+          rows = await queryAll(sql, params);
+          break;
         }
-        sql += ' GROUP BY Month, w.Warehouse_ID ORDER BY Month DESC, Total_Revenue DESC';
-        rows = db.prepare(sql).all(...params);
-        break;
-      }
-      case 'low-stock': {
-        let sql = `
-          SELECT p.Product_ID, p.Product_Name, p.Category, w.Location AS Warehouse_Location,
-                 s.Quantity_On_Hand, p.Reorder_Threshold,
-                 (p.Reorder_Threshold - s.Quantity_On_Hand) AS Units_Below_Threshold,
-                 s.Last_Updated
-          FROM Inventory_Stock s
-          INNER JOIN Products p ON s.Product_ID = p.Product_ID
-          INNER JOIN Warehouses w ON s.Warehouse_ID = w.Warehouse_ID
-          WHERE s.Quantity_On_Hand <= p.Reorder_Threshold
-        `;
-        const params: unknown[] = [];
-        if (warehouseId) {
-          sql += ' AND s.Warehouse_ID = ?';
-          params.push(warehouseId);
+        case 'low-stock': {
+          let sql = `
+            SELECT p.Product_ID, p.Product_Name, p.Category, w.Location AS Warehouse_Location,
+                   s.Quantity_On_Hand, p.Reorder_Threshold,
+                   (p.Reorder_Threshold - s.Quantity_On_Hand) AS Units_Below_Threshold,
+                   s.Last_Updated
+            FROM Inventory_Stock s
+            INNER JOIN Products p ON s.Product_ID = p.Product_ID
+            INNER JOIN Warehouses w ON s.Warehouse_ID = w.Warehouse_ID
+            WHERE s.Quantity_On_Hand <= p.Reorder_Threshold
+          `;
+          const params: (string | number)[] = [];
+          if (warehouseId) {
+            sql += ' AND s.Warehouse_ID = ?';
+            params.push(warehouseId);
+          }
+          sql += ' ORDER BY Units_Below_Threshold DESC';
+          rows = await queryAll(sql, params);
+          break;
         }
-        sql += ' ORDER BY Units_Below_Threshold DESC';
-        rows = db.prepare(sql).all(...params);
-        break;
-      }
-      case 'demand-predictions': {
-        let sql = `
-          SELECT pl.Log_ID, p.Product_Name, p.Category, w.Location AS Warehouse_Location,
-                 COALESCE(s.Quantity_On_Hand, 0) AS Current_Stock,
-                 pl.Predicted_Demand, pl.Model_RMSE, pl.Recommended_Action, pl.Generated_At
-          FROM Predictive_Logs pl
-          INNER JOIN Products p ON pl.Product_ID = p.Product_ID
-          INNER JOIN Warehouses w ON pl.Warehouse_ID = w.Warehouse_ID
-          LEFT JOIN Inventory_Stock s ON pl.Product_ID = s.Product_ID AND pl.Warehouse_ID = s.Warehouse_ID
-          WHERE 1=1
-        `;
-        const params: unknown[] = [];
-        if (warehouseId) {
-          sql += ' AND pl.Warehouse_ID = ?';
-          params.push(warehouseId);
+        case 'demand-predictions': {
+          let sql = `
+            SELECT pl.Log_ID, p.Product_Name, p.Category, w.Location AS Warehouse_Location,
+                   COALESCE(s.Quantity_On_Hand, 0) AS Current_Stock,
+                   pl.Predicted_Demand, pl.Model_RMSE, pl.Recommended_Action, pl.Generated_At
+            FROM Predictive_Logs pl
+            INNER JOIN Products p ON pl.Product_ID = p.Product_ID
+            INNER JOIN Warehouses w ON pl.Warehouse_ID = w.Warehouse_ID
+            LEFT JOIN Inventory_Stock s ON pl.Product_ID = s.Product_ID AND pl.Warehouse_ID = s.Warehouse_ID
+            WHERE 1=1
+          `;
+          const params: (string | number)[] = [];
+          if (warehouseId) {
+            sql += ' AND pl.Warehouse_ID = ?';
+            params.push(warehouseId);
+          }
+          sql += ' ORDER BY pl.Predicted_Demand DESC';
+          rows = await queryAll(sql, params);
+          break;
         }
-        sql += ' ORDER BY pl.Predicted_Demand DESC';
-        rows = db.prepare(sql).all(...params);
-        break;
-      }
-      case 'risk-classification': {
-        let sql = `
-          SELECT p.Product_Name, w.Location AS Warehouse_Location,
-                 COALESCE(s.Quantity_On_Hand, 0) AS Current_Stock,
-                 p.Reorder_Threshold, pl.Predicted_Demand,
-                 CASE pl.Risk_Tier
-                   WHEN 1 THEN 'Tier 1: High Stockout Risk'
-                   WHEN 2 THEN 'Tier 2: High Overstock Risk'
-                   ELSE 'Tier 0: Normal'
-                 END AS Risk_Category,
-                 pl.Recommended_Action
-          FROM Predictive_Logs pl
-          INNER JOIN Products p ON pl.Product_ID = p.Product_ID
-          INNER JOIN Warehouses w ON pl.Warehouse_ID = w.Warehouse_ID
-          LEFT JOIN Inventory_Stock s ON pl.Product_ID = s.Product_ID AND pl.Warehouse_ID = s.Warehouse_ID
-          WHERE 1=1
-        `;
-        const params: unknown[] = [];
-        if (warehouseId) {
-          sql += ' AND pl.Warehouse_ID = ?';
-          params.push(warehouseId);
+        case 'risk-classification': {
+          let sql = `
+            SELECT p.Product_Name, w.Location AS Warehouse_Location,
+                   COALESCE(s.Quantity_On_Hand, 0) AS Current_Stock,
+                   p.Reorder_Threshold, pl.Predicted_Demand,
+                   CASE pl.Risk_Tier
+                     WHEN 1 THEN 'Tier 1: High Stockout Risk'
+                     WHEN 2 THEN 'Tier 2: High Overstock Risk'
+                     ELSE 'Tier 0: Normal'
+                   END AS Risk_Category,
+                   pl.Recommended_Action
+            FROM Predictive_Logs pl
+            INNER JOIN Products p ON pl.Product_ID = p.Product_ID
+            INNER JOIN Warehouses w ON pl.Warehouse_ID = w.Warehouse_ID
+            LEFT JOIN Inventory_Stock s ON pl.Product_ID = s.Product_ID AND pl.Warehouse_ID = s.Warehouse_ID
+            WHERE 1=1
+          `;
+          const params: (string | number)[] = [];
+          if (warehouseId) {
+            sql += ' AND pl.Warehouse_ID = ?';
+            params.push(warehouseId);
+          }
+          sql += ' ORDER BY pl.Risk_Tier DESC, pl.Predicted_Demand DESC';
+          rows = await queryAll(sql, params);
+          break;
         }
-        sql += ' ORDER BY pl.Risk_Tier DESC, pl.Predicted_Demand DESC';
-        rows = db.prepare(sql).all(...params);
-        break;
+        default:
+          res.status(400).json({ error: 'Unknown report type requested.' });
+          return;
       }
-      default:
-        res.status(400).json({ error: 'Unknown report type requested.' });
-        return;
+
+      res.json({ reportType, rows });
+    } catch (err) {
+      const mapped = mapSqliteError(err);
+      res.status(mapped.status).json({ error: mapped.message });
     }
-
-    res.json({ reportType, rows });
   });
 
   // -------------------------------------------------------------------------
   // User Management & RBAC (Admin Only)
   // -------------------------------------------------------------------------
-  app.get('/api/users', authenticate, requireRole('Admin'), (_req, res) => {
-    const users = db
-      .prepare('SELECT User_ID, Full_Name, Email, Role, Created_At FROM Users ORDER BY User_ID ASC')
-      .all();
-    res.json(users);
+  app.get('/api/users', authenticate, requireRole('Admin'), async (_req, res) => {
+    try {
+      const users = await queryAll(
+        'SELECT User_ID, Full_Name, Email, Role, Created_At FROM Users ORDER BY User_ID ASC'
+      );
+      res.json(users);
+    } catch (err) {
+      const mapped = mapSqliteError(err);
+      res.status(mapped.status).json({ error: mapped.message });
+    }
   });
 
-  app.post('/api/users', authenticate, requireRole('Admin'), (req, res) => {
+  app.post('/api/users', authenticate, requireRole('Admin'), async (req, res) => {
     const { Full_Name, Email, Password, Role } = req.body as {
       Full_Name?: string;
       Email?: string;
@@ -1312,12 +1391,14 @@ export function createApiApp(): Express {
     }
 
     try {
-      const info = db
-        .prepare('INSERT INTO Users (Full_Name, Email, Password_Hash, Role) VALUES (?, ?, ?, ?)')
-        .run(Full_Name.trim(), Email.trim().toLowerCase(), hashPassword(Password), Role);
-      const created = db
-        .prepare('SELECT User_ID, Full_Name, Email, Role, Created_At FROM Users WHERE User_ID = ?')
-        .get(info.lastInsertRowid);
+      const info = await executeSql(
+        'INSERT INTO Users (Full_Name, Email, Password_Hash, Role) VALUES (?, ?, ?, ?)',
+        [Full_Name.trim(), Email.trim().toLowerCase(), hashPassword(Password), Role]
+      );
+      const created = await queryOne(
+        'SELECT User_ID, Full_Name, Email, Role, Created_At FROM Users WHERE User_ID = ?',
+        [info.lastInsertRowid]
+      );
       res.status(201).json(created);
     } catch (err) {
       const mapped = mapSqliteError(err);
@@ -1325,7 +1406,7 @@ export function createApiApp(): Express {
     }
   });
 
-  app.put('/api/users/:id', authenticate, requireRole('Admin'), (req, res) => {
+  app.put('/api/users/:id', authenticate, requireRole('Admin'), async (req, res) => {
     const id = Number(req.params.id);
     const { Full_Name, Role, Password } = req.body as {
       Full_Name?: string;
@@ -1344,18 +1425,23 @@ export function createApiApp(): Express {
           res.status(400).json({ error: 'New password must be at least 8 characters.' });
           return;
         }
-        db.prepare('UPDATE Users SET Full_Name = ?, Role = ?, Password_Hash = ? WHERE User_ID = ?').run(
+        await executeSql('UPDATE Users SET Full_Name = ?, Role = ?, Password_Hash = ? WHERE User_ID = ?', [
           Full_Name.trim(),
           Role,
           hashPassword(Password),
-          id
-        );
+          id,
+        ]);
       } else {
-        db.prepare('UPDATE Users SET Full_Name = ?, Role = ? WHERE User_ID = ?').run(Full_Name.trim(), Role, id);
+        await executeSql('UPDATE Users SET Full_Name = ?, Role = ? WHERE User_ID = ?', [
+          Full_Name.trim(),
+          Role,
+          id,
+        ]);
       }
-      const updated = db
-        .prepare('SELECT User_ID, Full_Name, Email, Role, Created_At FROM Users WHERE User_ID = ?')
-        .get(id);
+      const updated = await queryOne(
+        'SELECT User_ID, Full_Name, Email, Role, Created_At FROM Users WHERE User_ID = ?',
+        [id]
+      );
       if (!updated) {
         res.status(404).json({ error: 'User not found.' });
         return;
@@ -1367,18 +1453,23 @@ export function createApiApp(): Express {
     }
   });
 
-  app.delete('/api/users/:id', authenticate, requireRole('Admin'), (req: AuthenticatedRequest, res) => {
-    const id = Number(req.params.id);
-    if (req.user?.userId === id) {
-      res.status(400).json({ error: 'You cannot delete your own active Admin session account.' });
-      return;
+  app.delete('/api/users/:id', authenticate, requireRole('Admin'), async (req: AuthenticatedRequest, res) => {
+    try {
+      const id = Number(req.params.id);
+      if (req.user?.userId === id) {
+        res.status(400).json({ error: 'You cannot delete your own active Admin session account.' });
+        return;
+      }
+      const info = await executeSql('DELETE FROM Users WHERE User_ID = ?', [id]);
+      if (info.rowsAffected === 0) {
+        res.status(404).json({ error: 'User not found.' });
+        return;
+      }
+      res.json({ deleted: true, User_ID: id });
+    } catch (err) {
+      const mapped = mapSqliteError(err);
+      res.status(mapped.status).json({ error: mapped.message });
     }
-    const info = db.prepare('DELETE FROM Users WHERE User_ID = ?').run(id);
-    if (info.changes === 0) {
-      res.status(404).json({ error: 'User not found.' });
-      return;
-    }
-    res.json({ deleted: true, User_ID: id });
   });
 
   // -------------------------------------------------------------------------
@@ -1426,38 +1517,57 @@ LIMIT 15;`,
     },
   };
 
-  app.get('/api/dbms/overview', authenticate, requireRole('Admin', 'Inventory Manager'), (_req, res) => {
-    const tableCounts = {
-      Warehouses: (db.prepare('SELECT COUNT(*) as c FROM Warehouses').get() as { c: number }).c,
-      Products: (db.prepare('SELECT COUNT(*) as c FROM Products').get() as { c: number }).c,
-      Inventory_Stock: (db.prepare('SELECT COUNT(*) as c FROM Inventory_Stock').get() as { c: number }).c,
-      Historical_Sales: (db.prepare('SELECT COUNT(*) as c FROM Historical_Sales').get() as { c: number }).c,
-      Predictive_Logs: (db.prepare('SELECT COUNT(*) as c FROM Predictive_Logs').get() as { c: number }).c,
-      Users: (db.prepare('SELECT COUNT(*) as c FROM Users').get() as { c: number }).c,
-    };
+  app.get('/api/dbms/overview', authenticate, requireRole('Admin', 'Inventory Manager'), async (_req, res) => {
+    try {
+      const [w, p, s, hs, pl, u] = await Promise.all([
+        queryOne<{ c: number }>('SELECT COUNT(*) as c FROM Warehouses'),
+        queryOne<{ c: number }>('SELECT COUNT(*) as c FROM Products'),
+        queryOne<{ c: number }>('SELECT COUNT(*) as c FROM Inventory_Stock'),
+        queryOne<{ c: number }>('SELECT COUNT(*) as c FROM Historical_Sales'),
+        queryOne<{ c: number }>('SELECT COUNT(*) as c FROM Predictive_Logs'),
+        queryOne<{ c: number }>('SELECT COUNT(*) as c FROM Users'),
+      ]);
 
-    const schemaPath = path.resolve(process.cwd(), 'database/mysql_schema_and_seed.sql');
-    const mysqlSchema = fs.existsSync(schemaPath) ? fs.readFileSync(schemaPath, 'utf8') : '';
+      const tableCounts = {
+        Warehouses: Number(w?.c ?? 0),
+        Products: Number(p?.c ?? 0),
+        Inventory_Stock: Number(s?.c ?? 0),
+        Historical_Sales: Number(hs?.c ?? 0),
+        Predictive_Logs: Number(pl?.c ?? 0),
+        Users: Number(u?.c ?? 0),
+      };
 
-    const presets = Object.entries(PRESET_QUERIES).map(([id, q]) => ({
-      id,
-      label: q.label,
-      description: q.description,
-      sql: q.sql,
-    }));
+      const schemaPath = path.resolve(process.cwd(), 'database/mysql_schema_and_seed.sql');
+      const mysqlSchema = fs.existsSync(schemaPath) ? fs.readFileSync(schemaPath, 'utf8') : '';
 
-    res.json({ tableCounts, presets, mysqlSchema });
+      const presets = Object.entries(PRESET_QUERIES).map(([id, q]) => ({
+        id,
+        label: q.label,
+        description: q.description,
+        sql: q.sql,
+      }));
+
+      res.json({ tableCounts, presets, mysqlSchema });
+    } catch (err) {
+      const mapped = mapSqliteError(err);
+      res.status(mapped.status).json({ error: mapped.message });
+    }
   });
 
-  app.post('/api/dbms/query', authenticate, requireRole('Admin', 'Inventory Manager'), (req, res) => {
-    const { presetId } = req.body as { presetId?: string };
-    if (!presetId || !PRESET_QUERIES[presetId]) {
-      res.status(400).json({ error: 'Invalid preset query identifier.' });
-      return;
+  app.post('/api/dbms/query', authenticate, requireRole('Admin', 'Inventory Manager'), async (req, res) => {
+    try {
+      const { presetId } = req.body as { presetId?: string };
+      if (!presetId || !PRESET_QUERIES[presetId]) {
+        res.status(400).json({ error: 'Invalid preset query identifier.' });
+        return;
+      }
+      const preset = PRESET_QUERIES[presetId];
+      const rows = await queryAll(preset.sql);
+      res.json({ presetId, sql: preset.sql, rows });
+    } catch (err) {
+      const mapped = mapSqliteError(err);
+      res.status(mapped.status).json({ error: mapped.message });
     }
-    const preset = PRESET_QUERIES[presetId];
-    const rows = db.prepare(preset.sql).all();
-    res.json({ presetId, sql: preset.sql, rows });
   });
 
   return app;

@@ -1,7 +1,7 @@
 import express from 'express';
 import path from 'path';
 import { createServer as createViteServer } from 'vite';
-import { createApiApp, ensureInitialized } from './server/app.ts';
+import { createApiApp, ensureInitialized } from './server/app';
 
 async function startServer() {
   await ensureInitialized();
