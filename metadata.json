@@ -1,0 +1,6 @@
+{
+  "name": "OptiChain DBMS — Predictive Supply Chain & Inventory Optimization",
+  "description": "Relational DBMS and supervised machine learning platform for multi-warehouse inventory management, sales tracking, demand forecasting, and stock risk classification.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
