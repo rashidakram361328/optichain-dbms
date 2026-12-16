@@ -11,6 +11,7 @@ Run locally with MySQL 8.0:
 """
 
 import os
+import secrets
 from datetime import datetime, timedelta
 from typing import Optional
 
@@ -26,15 +27,38 @@ from ml_pipeline import train_and_predict_mysql
 
 app = FastAPI(title="OptiChain DBMS API (FastAPI + MySQL)")
 security = HTTPBearer()
-JWT_SECRET = os.environ.get("JWT_SECRET", "dev-only-override-in-prod")
+JWT_SECRET = os.environ.get("JWT_SECRET") or secrets.token_hex(32)
+
+allowed_origins = [
+    origin.strip()
+    for origin in os.environ.get(
+        "ALLOWED_ORIGINS",
+        "http://localhost:3000,https://optichain-dbms.vercel.app",
+    ).split(",")
+    if origin.strip()
+]
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:3000"],
+    allow_origins=allowed_origins,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@app.get("/")
+def root_status():
+    return {
+        "service": "OptiChain DBMS FastAPI Backend",
+        "status": "ok",
+        "health": "/api/health",
+    }
+
+
+@app.get("/api/health")
+def health_check():
+    return {"status": "ok", "engine": "FastAPI + MySQL + Scikit-learn"}
 
 
 def get_db():

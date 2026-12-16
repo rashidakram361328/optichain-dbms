@@ -9,6 +9,8 @@ export function getAuthToken(): string | null {
   return inMemoryToken;
 }
 
+const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/$/, '');
+
 export async function apiRequest<T>(
   path: string,
   options: RequestInit = {}
@@ -21,7 +23,8 @@ export async function apiRequest<T>(
     headers.set('Authorization', `Bearer ${inMemoryToken}`);
   }
 
-  const res = await fetch(path, {
+  const targetUrl = path.startsWith('http') ? path : `${API_BASE_URL}${path}`;
+  const res = await fetch(targetUrl, {
     ...options,
     headers,
   });

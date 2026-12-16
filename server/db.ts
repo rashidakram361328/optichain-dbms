@@ -2,7 +2,10 @@ import Database from 'better-sqlite3';
 import path from 'path';
 import crypto from 'crypto';
 
-const DB_PATH = path.resolve(process.cwd(), 'optichain.db');
+const isVercel = Boolean(process.env.VERCEL || process.env.VERCEL_ENV);
+export const DB_PATH = isVercel
+  ? path.join('/tmp', 'optichain.db')
+  : path.resolve(process.cwd(), 'optichain.db');
 
 export const db = new Database(DB_PATH);
 
